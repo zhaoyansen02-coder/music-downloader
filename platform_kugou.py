@@ -3,13 +3,14 @@
 
 接口与签名算法逆向自 KuGouMusicApi（酷狗概念版 lite，platform=lite）。
 - 扫码登录：login-user.kugou.com/v2/qrcode + /v2/get_userinfo_qrcode（web 签名）
-- 歌曲直链：gateway.kugou.com/v5/url（tracker，encryptKey=signKey + android 签名）
+- 歌曲直链：tracker.kugou.com/v6/priv_url（POST，带 x-router 头，android 签名）
+  → 免费账号取 climax_info.url（完整未加密 128k mp3）；320k 为 VIP(pay_type=3) 跳过
 - 元数据：gateway /v2/get_res_privilege/lite（歌名/歌手/专辑/封面 + 免费/VIP 判断）
 - 歌词：lyrics.kugou.com/v1/search（拿 id+accesskey）→ lyrics.kugou.com/download（fmt=lrc）
 - 歌单：gateway.kugou.com/pubsongs/v2/get_other_list_file_nofilt（android 签名）
 
 ⚠ 老接口 wwwapi.kugou.com/.../getdata 已失效（err 30020），已弃用。
-⚠ v5/url 在部分云服务器 IP 会触发验证码（errcode 20028），本机运行正常。
+⚠ 旧 v5/url 在云服务器 IP 会触发 SSA 验证码（errcode 20028），已改用 v6/priv_url。
 """
 
 import os
@@ -177,12 +178,28 @@ def _api_post(path, body, encrypt="android", base=GATEWAY, x_router=None, cookie
 # ---------------------------------------------------------------------------
 # 链接解析
 # ---------------------------------------------------------------------------
+def _resolve_redirect(url, timeout=15):
+    """跟随短链接重定向，返回最终 URL（失败返回原 URL）。"""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.geturl()
+    except Exception:
+        return url
+
+
 def parse_url(url):
     if not url:
         return None
-    # 歌曲：hash
+    if "kugou.com" not in url and not _HASH_RE.search(url):
+        return None
+    # 短链接（如 t1.kugou.com/xxxx）：本身不带 hash/special，跟随重定向拿到带 hash 的落地页
+    if "kugou.com" in url and not _HASH_RE.search(url) \
+            and "special" not in url and "global_collection_id" not in url:
+        url = _resolve_redirect(url)
+    # 歌曲：hash（含重定向落地页 query 里的 &hash=）
     m = _HASH_RE.search(url)
-    if m and "kugou.com" in url:
+    if m:
         return {"kind": "song", "id": m.group(1).lower()}
     # 歌单：special id 或 global_collection_id
     if "special" in url or "global_collection_id" in url:
@@ -351,37 +368,111 @@ def fetch_lyrics(song_id, auth):
     return _lyric_download(id_, accesskey)
 
 
+def _priv_url(hash_, album_audio_id, auth):
+    """POST tracker.kugou.com/v6/priv_url：返回 data 列表（各音质直链信息）。
+
+    v5/url 在云服务器 IP 会触发 SSA 验证码（errcode 20028），此接口带 x-router 头
+    可直接拿到直链，无需验证码。
+    ⚠ 两个硬性要求，否则 20010 "unmarshal failed"：
+       dfid 必须为 '-'；resource.album_audio_id 必须为字符串（非数字）。
+    """
+    token = auth.get("token") if auth else ""
+    userid = int(auth.get("userid") or 0) if auth else 0
+    mid = _MID
+    body = {
+        "area_code": "1",
+        "behavior": "play",
+        "qualities": ["128", "320", "flac", "high", "multitrack",
+                      "viper_atmos", "viper_tape", "viper_clear", "super"],
+        "resource": {
+            "album_audio_id": str(album_audio_id or 0),
+            "collect_list_id": "3",
+            "collect_time": int(time.time() * 1000),
+            "hash": hash_,
+            "id": 0,
+            "page_id": 1,
+            "type": "audio",
+        },
+        "token": token,
+        "tracker_param": {
+            "all_m": 1,
+            "auth": "",
+            "is_free_part": 0,
+            "key": _sign_key(hash_, mid, userid),
+            "module_id": 0,
+            "need_climax": 1,
+            "need_xcdn": 1,
+            "open_time": "",
+            "pid": "411",
+            "pidversion": "3001",
+            "priv_vip_type": "6",
+            "viptoken": "",
+        },
+        "userid": str(userid),
+        "vip": 0,
+    }
+    body_str = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+    p = {"dfid": "-", "mid": mid, "uuid": "-",
+         "appid": APPID, "clientver": CLIENTVER, "clienttime": int(time.time())}
+    s = "".join(f"{k}={p[k]}" for k in sorted(p))
+    p["signature"] = _md5(SALT_ANDROID + s + body_str + SALT_ANDROID)
+    url = "http://tracker.kugou.com/v6/priv_url?" + urllib.parse.urlencode(p)
+    hd = _device_headers(p, content_type="application/json", x_router="tracker.kugou.com")
+    req = urllib.request.Request(url, data=body_str.encode("utf-8"), headers=hd, method="POST")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read()
+    if not raw:
+        return []
+    return (json.loads(raw.decode("utf-8", "replace")) or {}).get("data") or []
+
+
 def fetch_audio(song_id, auth):
-    """v5/url 拿播放直链（优先 flac(1000)，回退 320/128）。返回 (url, extra)。"""
+    """拿免费播放直链。返回 (url, extra)。
+
+    免费账号权益为 128k：climax_info.url 是完整未加密 mp3（首选）；320k/flac 等
+    pay_type=3 为 VIP/付费，检测到则跳过（不绕过）。
+    """
     cookie = {"token": auth.get("token"), "userid": auth.get("userid")} if auth else {}
-    for quality in (1000, 320, 128):
-        params = {
-            "album_id": 0,
-            "area_code": 1,
-            "hash": str(song_id).lower(),
-            "ssa_flag": "is_fromtrack",
-            "version": 11430,
-            "page_id": 967177915,
-            "quality": quality,
-            "album_audio_id": 0,
-            "behavior": "play",
-            "pid": 411,
-            "cmd": 26,
-            "pidversion": 3001,
-            "IsFreePart": 0,
-            "ppage_id": "356753938,823673182,967485191",
-            "cdnBackup": 1,
-            "module": "",
-            "clientver": 11430,
-        }
-        resp = _api("/v5/url", params, encrypt="android", not_sign=False,
-                    encrypt_key=True, x_router="trackercdn.kugou.com", cookie=cookie) or {}
-        data = resp.get("data") or {}
-        urls = data.get("url") or data.get("play_url") or data.get("backup_url")
-        if isinstance(urls, list) and urls:
-            return urls[0], {"ext": ".mp3"}
-        if isinstance(urls, str) and urls:
-            return urls, {"ext": ".mp3"}
+    hash_ = str(song_id).lower()
+    pv = _privilege(hash_, cookie)
+    album_audio_id = pv.get("album_audio_id") or 0
+
+    data = _priv_url(hash_, album_audio_id, auth)
+    if not data:
+        return None, {}
+    item = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
+    info = item.get("info") or {}
+    headers = {"User-Agent": UA}
+
+    # 1) 免费的高码率 mp3 直链（relate_goods 里 pay_type=0 且 tracker_url 非空的 mp3）
+    for g in item.get("relate_goods") or []:
+        if not isinstance(g, dict):
+            continue
+        if g.get("pay_type") != 0 or g.get("status") != 1:
+            continue
+        if g.get("quality") not in ("320", "flac", "high", "super"):
+            continue
+        urls = (g.get("info") or {}).get("tracker_url") or []
+        if urls:
+            return urls[0], {"ext": ".mp3", "headers": headers}
+
+    # 2) 完整免费 mp3（climax_info.url，未加密 128k，主路径）
+    climax = info.get("climax_info") or {}
+    curls = climax.get("url") or []
+    if curls:
+        return curls[0], {"ext": ".mp3", "headers": headers}
+
+    # 3) 兜底：任何免费音质的 tracker_url（含 multitrack mkv 分轨）
+    for g in item.get("relate_goods") or []:
+        if not isinstance(g, dict):
+            continue
+        if g.get("pay_type") != 0 or g.get("status") != 1:
+            continue
+        urls = (g.get("info") or {}).get("tracker_url") or []
+        if urls:
+            return urls[0], {"ext": ".mp3", "headers": headers}
+
+    # 4) 只剩加密 mgg（en_tracker_url）或 VIP：不支持/跳过
     return None, {}
 
 
