@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""音乐下载工具：网易云 / 汽水 / QQ音乐 / 酷狗 四平台自研下载器。
+"""音乐下载工具：网易云 / QQ音乐 / 酷狗 三平台自研下载器。
 
 独立项目（D:\\Code\\音乐下载工具），不依赖 yt-dlp，四个平台走自研 HTTP 接口。
 通用 UI 常量/工具复制自 First Project 的 copy_capture.py（跨项目复制，非 import）。
@@ -27,7 +27,6 @@ import urllib.parse
 import tkinter as tk
 from tkinter import ttk, scrolledtext, filedialog, messagebox
 
-import platform_soda
 import platform_kugou
 
 APP_TITLE = "音乐下载工具"
@@ -266,9 +265,9 @@ class _Cancelled(Exception):
 
 
 # ---------------------------------------------------------------------------
-# 平台注册（阶段1：汽水 + 酷狗；阶段2：+ 网易云 + QQ音乐）
+# 平台注册（阶段1：酷狗；阶段2：+ 网易云 + QQ音乐）
 # ---------------------------------------------------------------------------
-PLATFORMS = [platform_soda, platform_kugou]
+PLATFORMS = [platform_kugou]
 
 
 # ---------------------------------------------------------------------------
@@ -543,7 +542,7 @@ class MusicApp:
         header = ttk.Frame(self.root)
         header.pack(fill="x", padx=16, pady=(12, 0))
         ttk.Label(header, text=APP_TITLE, style="Header.TLabel").pack(anchor="w")
-        ttk.Label(header, text="粘贴音乐分享链接，下载 网易云 / 汽水 / QQ音乐 / 酷狗 的歌曲与歌词（自研接口）",
+        ttk.Label(header, text="粘贴音乐分享链接，下载 网易云 / QQ音乐 / 酷狗 的歌曲与歌词（自研接口）",
                   style="Sub.TLabel").pack(anchor="w")
 
         # 外观
@@ -733,7 +732,7 @@ class MusicApp:
                 win.after(600, lambda: self._on_login_window_close(win))
         else:
             if win.winfo_exists():
-                win.status_var.set(reason or "未检测到本机汽水客户端登录态")
+                win.status_var.set(reason or "未检测到本机客户端登录态")
 
     def _open_login(self, platform):
         if platform.PLATFORM_KEY in self.login_wins:
@@ -760,7 +759,7 @@ class MusicApp:
                       wraplength=340, justify="left").pack(padx=20)
 
         if getattr(platform, "login_one_click", None) is not None:
-            ttk.Button(win, text="一键登录（读取本机汽水客户端）",
+            ttk.Button(win, text=f"一键登录（读取本机{platform.PLATFORM_NAME}客户端）",
                        command=lambda: self._do_one_click_login(platform, win)).pack(padx=20, pady=(8, 0))
 
         win.qr_label = ttk.Label(win, text="正在生成二维码…")
