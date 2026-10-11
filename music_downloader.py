@@ -727,29 +727,48 @@ class MusicApp:
         win.qr_label = ttk.Label(win, text="正在生成二维码…")
         win.qr_label.pack(padx=20, pady=12)
         win.status_var = tk.StringVar(value="准备中…")
-        ttk.Label(win, textvariable=win.status_var).pack(padx=20, pady=(0, 16))
+        ttk.Label(win, textvariable=win.status_var).pack(padx=20, pady=(0, 4))
+        ttk.Button(win, text="刷新二维码",
+                   command=lambda: self._start_login_worker(platform, win)).pack(padx=20, pady=(0, 16))
 
-        win.protocol("WM_DELETE_WINDOW", self._close_login_window)
+        win.protocol("WM_DELETE_WINDOW", lambda w=win: self._on_login_window_close(w))
+
+        self._start_login_worker(platform, win)
+
+    def _start_login_worker(self, platform, win):
+        """（重新）发起扫码登录：停旧线程 → 生成新二维码 → 轮询。"""
+        old_stop = getattr(win, "login_stop", None)
+        if old_stop is not None:
+            old_stop.set()
+        stop = threading.Event()
+        win.login_stop = stop
+        if win.winfo_exists():
+            win.status_var.set("正在生成二维码…")
 
         def worker():
             try:
                 qr_bytes, session = platform.login_qr()
-                self.msg_q.put(("login_qr", win, qr_bytes))
-                auth = platform.login_poll(session, self.stop_flag)
+                if stop.is_set():
+                    return
+                note = session.get("note", "") if isinstance(session, dict) else ""
+                self.msg_q.put(("login_qr", win, qr_bytes, note))
+                auth = platform.login_poll(session, stop)
+                if stop.is_set():
+                    return
                 if auth:
                     self.msg_q.put(("login_ok", win, platform.PLATFORM_KEY, auth))
                 else:
-                    self.msg_q.put(("login_fail", win, "二维码已过期或未完成登录"))
+                    self.msg_q.put(("login_fail", win, "二维码已过期，请点击「刷新二维码」重试"))
             except Exception as e:
-                self.msg_q.put(("login_fail", win, f"登录失败：{e}"))
+                if not stop.is_set():
+                    self.msg_q.put(("login_fail", win, f"登录失败：{e}"))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _close_login_window(self):
-        # 由 win.protocol 绑定；关闭时仅销毁窗口，登录线程自然结束
-        pass
-
     def _on_login_window_close(self, win):
+        stop = getattr(win, "login_stop", None)
+        if stop is not None:
+            stop.set()
         if win in self.login_wins.values():
             for k, v in list(self.login_wins.items()):
                 if v is win:
@@ -854,7 +873,7 @@ class MusicApp:
                 elif kind == "done":
                     self._on_done()
                 elif kind == "login_qr":
-                    self._show_login_qr(msg[1], msg[2])
+                    self._show_login_qr(msg[1], msg[2], msg[3] if len(msg) > 3 else "")
                 elif kind == "login_ok":
                     self._on_login_ok(msg[1], msg[2], msg[3])
                 elif kind == "login_fail":
@@ -863,7 +882,7 @@ class MusicApp:
             pass
         self.root.after(100, self._poll_queue)
 
-    def _show_login_qr(self, win, qr_bytes):
+    def _show_login_qr(self, win, qr_bytes, note=""):
         if not win.winfo_exists():
             return
         try:
@@ -872,7 +891,10 @@ class MusicApp:
             photo = ImageTk.PhotoImage(img)
             win.qr_label.configure(image=photo, text="")
             win.qr_label.image = photo
-            win.status_var.set("请用手机 App 扫码登录")
+            if note:
+                win.status_var.set(note)
+            else:
+                win.status_var.set("请用手机 App 扫码登录")
         except Exception as e:
             win.qr_label.configure(text=f"二维码显示失败：{e}")
 

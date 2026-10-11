@@ -19,7 +19,7 @@ import urllib.parse
 
 PLATFORM_KEY = "soda"
 PLATFORM_NAME = "汽水音乐"
-LOGIN_NOTE = "需用「抖音」App 扫码（不是汽水音乐 App）"
+LOGIN_NOTE = "需用「抖音」App 扫码（不是汽水音乐 App）；抖音提示「无法访问页面」时，请更新抖音到最新版"
 
 BASE = "https://api.qishui.com"
 UA_PC = "LunaPC/3.5.1"
@@ -133,7 +133,8 @@ def login_qr():
     qr_bytes = _png_from_data_uri(data.get("qrcode") or "")
     if not qr_bytes:
         raise RuntimeError(f"汽水登录：响应缺少二维码图片：{data}")
-    return qr_bytes, {"token": token, "cookie": cookie}
+    return qr_bytes, {"token": token, "cookie": cookie,
+                      "note": _parse_copywriting(data.get("copywriting") or "")}
 
 
 def login_poll(session, stop_event):
@@ -161,9 +162,12 @@ def login_poll(session, stop_event):
             result = json.loads(raw.decode("utf-8", "replace")) if raw else {}
             rdata = result.get("data") or {}
             status = rdata.get("status") or result.get("status")
+            if not sid:
+                # 兜底：有些版本把 sessionid 放进 body
+                sid = rdata.get("sessionid") or rdata.get("session_id")
             if sid:
                 return {"sessionid": sid}
-            if status in ("expired", "timeout", "invalid", "failed", "cancelled", 2):
+            if status in ("expired", "timeout", "invalid", "failed", "cancelled"):
                 return None
         except Exception:
             pass
@@ -209,6 +213,26 @@ def _png_from_data_uri(uri):
     if "," in uri:
         uri = uri.split(",", 1)[1]
     return base64.b64decode(uri)
+
+
+def _parse_copywriting(copywriting):
+    """服务端 copywriting 是 JSON 字符串，取 desc 文案并去掉富文本标签。
+
+    例：'{"desc":"请使用[color=red]「抖音 APP」[/]扫码验证，…"}'
+    返回纯文本提示，用于扫码弹窗展示（告诉用户该用哪个 App 扫）。
+    """
+    if not copywriting:
+        return ""
+    text = copywriting
+    try:
+        obj = json.loads(copywriting)
+        if isinstance(obj, dict):
+            text = obj.get("desc") or obj.get("title") or copywriting
+    except (ValueError, TypeError):
+        pass
+    text = re.sub(r"\[/?color[^\]]*\]", "", text)
+    text = re.sub(r"\[/\]", "", text)
+    return text.strip()
 
 
 def time_sleep(seconds, stop_event):
