@@ -2,7 +2,7 @@
 """汽水音乐（SodaMusic / qishui）平台模块（自研接口，纯函数，无 GUI 依赖）。
 
 接口逆向自汽水 PC 客户端（luna_pc 3.5.1）：
-- 扫码登录：passport/web/get_qrcode + check_qrconnect（sessionid 存 Set-Cookie）
+- 扫码登录：passport/web/get_qrcode + check_qrconnect（抖音护照 JSSDK web 流程，二维码即 PNG，sessionid 存 Set-Cookie）
 - 单曲：luna/pc/track_v2（sessionid 鉴权）
 - 音频解密：AES-128-CTR，MP4 box 遍历（spade_a → 密钥）
 - 歌词/歌单：分享页 HTML 内嵌 _ROUTER_DATA
@@ -19,13 +19,34 @@ import urllib.parse
 
 PLATFORM_KEY = "soda"
 PLATFORM_NAME = "汽水音乐"
-LOGIN_NOTE = "登录汽水音乐账号（sessionid）"
+LOGIN_NOTE = "需用「抖音」App 扫码（不是汽水音乐 App）"
 
 BASE = "https://api.qishui.com"
 UA_PC = "LunaPC/3.5.1"
+UA_WEB = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/120 Safari/537.36")
 UA_AUDIO = "libcurl-agent/1.0"
 
-# track_v2 固定 query（与登录一致）
+# 扫码登录（抖音护照 JSSDK web 流程）—— 老的 luna_pc 客户端参数已被服务器判过期（error 4031）
+QR_QUERY = {
+    "passport_jssdk_version": "2.4.13",
+    "passport_jssdk_type": "normal",
+    "is_from_ttaccountsdk": "1",
+    "aid": "386088",
+    "next": "https://api.qishui.com",
+    "need_logo": "false",
+    "need_short_url": "false",
+    "is_new_login": "1",
+}
+POLL_QUERY = {
+    "passport_jssdk_version": "2.4.13",
+    "passport_jssdk_type": "normal",
+    "is_from_ttaccountsdk": "1",
+    "aid": "386088",
+    "iid": "27960026095955",
+}
+
+# track_v2 固定 query（PC 客户端，与登录无关）
 QUERY = ("aid=386088&app_name=luna_pc&region=cn&iid=27960026095955"
          "&version_name=3.5.1&version_code=30050100&channel=official"
          "&device_platform=windows&device_type=Windows")
@@ -96,43 +117,53 @@ def parse_url(url):
 # 登录
 # ---------------------------------------------------------------------------
 def login_qr():
-    """发起扫码登录，返回 (二维码PNG字节, session)。session 供 login_poll 轮询。"""
-    import qrcode  # 惰性导入
-    import io
+    """发起扫码登录，返回 (二维码PNG字节, session)。session 供 login_poll 轮询。
 
-    url = BASE + "/passport/web/get_qrcode/?" + QUERY
-    resp = _http_json(url, headers={"User-Agent": UA_PC}) or {}
-    data = resp.get("data") or {}
-    token = data.get("token") or data.get("qr_token") or data.get("qrcode")
+    服务端直接返回 base64 PNG（data.qrcode），无需本地生成；token 用于轮询。
+    """
+    url = BASE + "/passport/web/get_qrcode/?" + urllib.parse.urlencode(QR_QUERY)
+    req = urllib.request.Request(url, headers={"User-Agent": UA_WEB})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read()
+        cookie = _cookie_header_from_set_cookie(resp.headers.get_all("Set-Cookie"))
+    data = (json.loads(raw.decode("utf-8", "replace")) or {}).get("data") or {}
+    token = data.get("token")
     if not token:
-        raise RuntimeError(f"汽水登录：未获取到二维码 token：{resp}")
-
-    content = data.get("url") or data.get("qr_url") or token
-    img = qrcode.make(content)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue(), {"token": token}
+        raise RuntimeError(f"汽水登录：未获取到二维码 token：{data}")
+    qr_bytes = _png_from_data_uri(data.get("qrcode") or "")
+    if not qr_bytes:
+        raise RuntimeError(f"汽水登录：响应缺少二维码图片：{data}")
+    return qr_bytes, {"token": token, "cookie": cookie}
 
 
 def login_poll(session, stop_event):
     """轮询扫码状态。成功返回 auth dict（sessionid），否则 None。"""
     token = session["token"]
-    url = BASE + "/passport/web/check_qrconnect/?"
-    headers = {"User-Agent": UA_PC, "Content-Type": "application/x-www-form-urlencoded"}
-    body = urllib.parse.urlencode({"token": token})
+    cookie = session.get("cookie", "")
+    url = BASE + "/passport/web/check_qrconnect/?" + urllib.parse.urlencode(POLL_QUERY)
+    headers = {"User-Agent": UA_WEB, "Content-Type": "application/x-www-form-urlencoded"}
+    if cookie:
+        headers["Cookie"] = cookie
+    body = urllib.parse.urlencode({
+        "need_logo": "false",
+        "need_short_url": "false",
+        "is_frontier": "true",
+        "token": token,
+        "is_new_login": "1",
+        "next": "https://api.qishui.com",
+    }).encode("utf-8")
     while not stop_event.is_set():
         try:
-            data, resp_headers = _http(url, method="POST", body=body, headers=headers)
-            result = json.loads(data.decode("utf-8", "replace")) if data else {}
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read()
+                sid = _cookie_value_from_set_cookie(resp.headers.get_all("Set-Cookie"), "sessionid")
+            result = json.loads(raw.decode("utf-8", "replace")) if raw else {}
             rdata = result.get("data") or {}
             status = rdata.get("status") or result.get("status")
-            # 成功：sessionid 优先从 Set-Cookie，其次从 body
-            sid = _cookie_value(resp_headers.get("Set-Cookie") or resp_headers.get("set-cookie"), "sessionid")
-            if not sid:
-                sid = rdata.get("sessionid") or rdata.get("session_id")
             if sid:
                 return {"sessionid": sid}
-            if status in ("expired", "timeout", "invalid", "failed", 2):
+            if status in ("expired", "timeout", "invalid", "failed", "cancelled", 2):
                 return None
         except Exception:
             pass
@@ -140,16 +171,44 @@ def login_poll(session, stop_event):
     return None
 
 
-def _cookie_value(set_cookie, name):
-    if not set_cookie:
+def _cookie_value_from_set_cookie(set_cookies, name):
+    """从 Set-Cookie 头（字符串或列表）里取 name 的值。"""
+    if not set_cookies:
         return None
-    for part in set_cookie.split(","):
-        part = part.strip()
-        if part.startswith(name + "=") or " " + name + "=" in part:
-            seg = [s for s in part.split(";") if s.strip().startswith(name + "=")]
-            if seg:
-                return seg[0].split("=", 1)[1].strip()
+    if isinstance(set_cookies, str):
+        set_cookies = [set_cookies]
+    for sc in set_cookies:
+        for part in sc.split(","):
+            part = part.strip()
+            if part.startswith(name + "=") or " " + name + "=" in part:
+                seg = [s for s in part.split(";") if s.strip().startswith(name + "=")]
+                if seg:
+                    return seg[0].split("=", 1)[1].strip()
     return None
+
+
+def _cookie_header_from_set_cookie(set_cookies):
+    """把 Set-Cookie 头列表转成可回传的 Cookie 头（只保留 key=value）。"""
+    if not set_cookies:
+        return ""
+    if isinstance(set_cookies, str):
+        set_cookies = [set_cookies]
+    parts = []
+    for sc in set_cookies:
+        for part in sc.split(","):
+            part = part.strip()
+            if "=" in part:
+                parts.append(part.split(";", 1)[0].strip())
+    return "; ".join(parts)
+
+
+def _png_from_data_uri(uri):
+    """'data:image/png;base64,...' → PNG 字节。"""
+    if not uri:
+        return b""
+    if "," in uri:
+        uri = uri.split(",", 1)[1]
+    return base64.b64decode(uri)
 
 
 def time_sleep(seconds, stop_event):
