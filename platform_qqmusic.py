@@ -49,12 +49,34 @@ _PLAYLIST_RE = re.compile(r"playlist/(\d+)")
 _DISSTID_RE = re.compile(r"[?&]disstid=(\d+)")
 _MID_RE = re.compile(r"[?&]mid=([0-9A-Za-z]+)")
 _SONGMID_RE = re.compile(r"[?&]songmid=([0-9A-Za-z]+)")
+_SONGID_RE = re.compile(r"[?&]songid=(\d+)")
 _SHORT_LINK_RE = re.compile(r"https?://[a-z0-9]*y\.qq\.com/[^?]*\?__=")  # c6.y.qq.com 等短链
 _PTUI_RE = re.compile(r"ptuiCB\((.*?)\)")
 _PTUI_ARGS_RE = re.compile(r"'((?:\\.|[^']*))'")
 _SIGX_RE = re.compile(r"(?:\?|&)ptsigx=(.+?)(?:&|$)")
 _UIN_RE = re.compile(r"(?:\?|&)uin=(.+?)(?:&|$)")
 _CODE_RE = re.compile(r"(?:\?|&)code=(.+?)(?:&|$)")
+
+
+def _songid_to_mid(songid):
+    """数字 songid → 字母数字 songmid。失败返回 None。"""
+    try:
+        sid = int(songid)
+    except (TypeError, ValueError):
+        return None
+    try:
+        r0 = _musicu({
+            "module": "music.pf_song_detail_svr",
+            "method": "get_song_detail_yqq",
+            "param": {"song_mid": "", "song_id": sid},
+        })
+        track = ((r0.get("data") or {}).get("track_info") or {})
+        mid = track.get("mid")
+        if mid and re.match(r"^[0-9A-Za-z]+$", mid):
+            return mid
+    except Exception:
+        pass
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -179,29 +201,51 @@ def parse_url(url):
         return None
     if "qq.com" not in url:
         return None
-    # 所有 c6.y.qq.com / i.y.qq.com / fcgi-bin/u 短链一律先跟随重定向
+    # 所有 c6.y.qq.com / fcgi-bin/u 短链一律先跟随 HTTP 302
+    # （JS 里的二次跳转不跟，但 songid= 参数已能拿到）
     needs_resolve = (
         "c6.y.qq.com" in url or
         "fcgi-bin/u" in url or
         "/u?__" in url or
-        _SHORT_LINK_RE.search(url) is not None or
-        (url.startswith("https://i.y.qq.com") and "songDetail" not in url and "playlist" not in url)
+        _SHORT_LINK_RE.search(url) is not None
     )
     if needs_resolve:
         url = _resolve(url, referer="https://y.qq.com/")
-    # 歌曲：优先 songDetail/{mid}
-    m = _SONG_DETAIL_RE.search(url)
-    if m:
-        return {"kind": "song", "id": m.group(1)}
-    # 歌曲：?songmid=xxx 或 ?mid=xxx（i.y.qq.com 旧版播放页）
-    m = _SONGMID_RE.search(url) or _MID_RE.search(url)
-    if m and ("song" in url.lower() or "playsong" in url.lower() or "detail" in url.lower()):
-        return {"kind": "song", "id": m.group(1)}
-    # 歌单：playlist/{id} 或 ?disstid=xxx
+
+    # 歌单：playlist/{id} 或 ?disstid=xxx（必须先于歌曲匹配，避免 playlist 里有 songid 误匹配）
     m = _PLAYLIST_RE.search(url) or _DISSTID_RE.search(url)
     if m:
         return {"kind": "playlist", "id": m.group(1)}
+
+    # 歌曲：songDetail/{xxx} — xxx 可能是字母数字 songmid，也可能是纯数字 songid
+    m = _SONG_DETAIL_RE.search(url)
+    if m:
+        val = m.group(1)
+        if val.isdigit():
+            return {"kind": "song", "id": val, "id_type": "songid"}
+        return {"kind": "song", "id": val, "id_type": "songmid"}
+    # 歌曲：?songmid=xxx 或 ?mid=xxx（i.y.qq.com 旧版播放页）
+    m = _SONGMID_RE.search(url) or _MID_RE.search(url)
+    if m and ("song" in url.lower() or "playsong" in url.lower() or "detail" in url.lower()):
+        return {"kind": "song", "id": m.group(1), "id_type": "songmid"}
+    # 歌曲：?songid=xxx（短链 302 到 i.y.qq.com 的 playsong 页）
+    m = _SONGID_RE.search(url)
+    if m:
+        return {"kind": "song", "id": m.group(1), "id_type": "songid"}
     return None
+
+
+def _resolve_songid(parsed):
+    """如果 parsed 是 songid 类型，转换为 songmid；否则原样返回。"""
+    if not parsed or parsed.get("kind") != "song":
+        return parsed
+    id_type = parsed.get("id_type") or "songmid"
+    if id_type == "songid":
+        mid = _songid_to_mid(parsed["id"])
+        if mid:
+            return {"kind": "song", "id": mid, "id_type": "songmid"}
+        return None
+    return parsed
 
 
 # ---------------------------------------------------------------------------
@@ -370,7 +414,46 @@ def login_cookie(cookie_str):
 # ---------------------------------------------------------------------------
 # 歌曲信息 / 直链 / 歌词 / 歌单
 # ---------------------------------------------------------------------------
-def fetch_song(songmid, auth):
+def _ensure_songmid(song_id_or_mid):
+    """把输入统一为字母数字 songmid：纯数字当作 songid 查询转换，否则直接返回。"""
+    s = str(song_id_or_mid or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return _songid_to_mid(s)
+    return s
+
+
+def fetch_song(song_id_or_mid, auth):
+    songmid = _ensure_songmid(song_id_or_mid)
+    if not songmid:
+        return {"title": str(song_id_or_mid), "artist": "未知歌手", "album": "", "cover_url": ""}
+    # 优先用 pf_song_detail_svr（同时支持 songid→mid 查到的完整元数据）
+    try:
+        r0 = _musicu({
+            "module": "music.pf_song_detail_svr",
+            "method": "get_song_detail_yqq",
+            "param": {"song_mid": songmid},
+        })
+        track = ((r0.get("data") or {}).get("track_info") or {})
+        if track and track.get("name"):
+            singers = track.get("singer") or []
+            artist = " / ".join(x.get("name") for x in singers
+                                if isinstance(x, dict) and x.get("name"))
+            album_obj = track.get("album") or {}
+            album = album_obj.get("name") or ""
+            albummid = album_obj.get("mid") or ""
+            cover_url = ("https://y.qq.com/music/photo_new/T002R300x300M000%s.jpg"
+                         % albummid) if albummid else ""
+            return {
+                "title": track.get("name") or songmid,
+                "artist": artist or "未知歌手",
+                "album": album,
+                "cover_url": cover_url,
+            }
+    except Exception:
+        pass
+    # 回退：fcg_play_single_song.fcg
     url = ("https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?songmid=%s"
            "&format=json&platform=yqq") % songmid
     _, _, raw = _read(url, referer="https://y.qq.com/")
@@ -397,8 +480,11 @@ def fetch_song(songmid, auth):
     }
 
 
-def fetch_audio(songmid, auth):
+def fetch_audio(song_id_or_mid, auth):
     """拿歌曲直链，M800(320k)→M500(128k) 降级。purl 为空（付费/版权）返回 (None, {})。"""
+    songmid = _ensure_songmid(song_id_or_mid)
+    if not songmid:
+        return None, {}
     guid = "%032x" % random.getrandbits(128)
     login_uin = str((auth or {}).get("musicid") or "0")
     for prefix in ("M800", "M500"):
@@ -416,14 +502,16 @@ def fetch_audio(songmid, auth):
         purl = info.get("purl") or ""
         if purl and sip:
             host = sip[0]
-            # 统一用 https / 兼容域名
             full = (host + purl).replace("http://", "https://")
             headers = {"User-Agent": UA, "Referer": "https://y.qq.com/"}
             return full, {"ext": ".mp3", "headers": headers}
     return None, {}
 
 
-def fetch_lyrics(songmid, auth):
+def fetch_lyrics(song_id_or_mid, auth):
+    songmid = _ensure_songmid(song_id_or_mid)
+    if not songmid:
+        return None
     url = ("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=%s"
            "&format=json&nobase64=1&g_tk=5381") % songmid
     _, _, raw = _read(url, referer="https://y.qq.com/")
