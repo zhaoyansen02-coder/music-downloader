@@ -177,7 +177,7 @@ def is_logged_in(auth):
 
 def login_cookie(cookie_str):
     """用用户从浏览器复制的 Cookie 字符串登录，返回 auth dict 或 None。"""
-    cookie_str = (cookie_str or "").strip()
+    cookie_str = _clean_cookie(cookie_str)
     if not cookie_str:
         return None
     # 必须包含 MUSIC_U
@@ -195,15 +195,44 @@ def login_cookie(cookie_str):
             return {"cookie": cookie_str, "nickname": nick}
     except Exception:
         pass
-    # 验证失败但格式看起来对，仍然返回（可能接口变了）
     return {"cookie": cookie_str}
 
 
 # ---------------------------------------------------------------------------
 # 歌曲信息 / 直链 / 歌词 / 歌单
 # ---------------------------------------------------------------------------
+def _clean_cookie(s):
+    """清洗浏览器复制过来的 Cookie 串。
+
+    Chrome DevTools 复制 Cookie 头值时，偶尔会把下一个 HTTP 头（如
+    "priority\\nu=0, i"）一起复制进来，因为 header 值里出现 \n 就是
+    边界了——HTTP 头值本身不允许裸换行，所以第一个 \r/\n 之后都是污染，
+    直接截断。然后按 ; 拆分，只保留形如 key=value 且 key 合法的片段。
+    """
+    if not s:
+        return ""
+    # HTTP 头值里遇到第一个换行就截断（后面都是 DevTools 复制带进来的下一个头）
+    for nl in ("\r\n", "\n", "\r"):
+        idx = s.find(nl)
+        if idx != -1:
+            s = s[:idx]
+    # 再把制表符等清成空格
+    s = s.replace("\t", " ").strip()
+    parts = []
+    for piece in s.split(";"):
+        piece = piece.strip()
+        if "=" in piece:
+            k, v = piece.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            # key 必须是合法 cookie 名：非空、不含空格、不以 : 开头
+            if k and not k.startswith(":") and " " not in k and ", " not in v:
+                parts.append(f"{k}={v}")
+    return "; ".join(parts)
+
+
 def _cookie(auth):
-    return (auth or {}).get("cookie") or ""
+    return _clean_cookie((auth or {}).get("cookie") or "")
 
 
 def fetch_song(song_id, auth):

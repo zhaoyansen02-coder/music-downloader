@@ -46,7 +46,10 @@ SIGN_KEY = "CJBPACrRuNy7"
 
 _SONG_DETAIL_RE = re.compile(r"songDetail/([0-9A-Za-z]+)")
 _PLAYLIST_RE = re.compile(r"playlist/(\d+)")
+_DISSTID_RE = re.compile(r"[?&]disstid=(\d+)")
 _MID_RE = re.compile(r"[?&]mid=([0-9A-Za-z]+)")
+_SONGMID_RE = re.compile(r"[?&]songmid=([0-9A-Za-z]+)")
+_SHORT_LINK_RE = re.compile(r"https?://[a-z0-9]*y\.qq\.com/[^?]*\?__=")  # c6.y.qq.com 等短链
 _PTUI_RE = re.compile(r"ptuiCB\((.*?)\)")
 _PTUI_ARGS_RE = re.compile(r"'((?:\\.|[^']*))'")
 _SIGX_RE = re.compile(r"(?:\?|&)ptsigx=(.+?)(?:&|$)")
@@ -87,13 +90,44 @@ def _read(url, cookie=None, referer=None, data=None, follow=True):
         return e.code, e.headers, e.read() if follow else b""
 
 
-def _resolve(url):
+def _resolve(url, referer=None):
+    """跟随短链重定向，返回最终 URL（失败返回原 URL）。"""
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        headers = {"User-Agent": UA}
+        if referer:
+            headers["Referer"] = referer
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.geturl()
     except Exception:
         return url
+
+
+def _clean_cookie(s):
+    """清洗浏览器复制过来的 Cookie 串。
+
+    Chrome DevTools 复制 Cookie 头值时，偶尔会把下一个 HTTP 头（如
+    "priority\\nu=0, i"）一起复制进来。HTTP 头值本身不允许裸换行，
+    所以第一个 \\r/\\n 之后都是污染，直接截断；然后按 ; 拆分，只保留
+    形如 key=value 且 key 合法的片段。
+    """
+    if not s:
+        return ""
+    for nl in ("\r\n", "\n", "\r"):
+        idx = s.find(nl)
+        if idx != -1:
+            s = s[:idx]
+    s = s.replace("\t", " ").strip()
+    parts = []
+    for piece in s.split(";"):
+        piece = piece.strip()
+        if "=" in piece:
+            k, v = piece.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k and not k.startswith(":") and " " not in k and ", " not in v:
+                parts.append(f"{k}={v}")
+    return "; ".join(parts)
 
 
 def _set_cookies(headers):
@@ -145,17 +179,26 @@ def parse_url(url):
         return None
     if "qq.com" not in url:
         return None
-    if ("y.qq.com" in url or "c6.y.qq.com" in url or
-            url.startswith("https://i.y.qq.com")):
-        if "fcgi-bin/u" in url or "/u?__" in url:
-            url = _resolve(url)
+    # 所有 c6.y.qq.com / i.y.qq.com / fcgi-bin/u 短链一律先跟随重定向
+    needs_resolve = (
+        "c6.y.qq.com" in url or
+        "fcgi-bin/u" in url or
+        "/u?__" in url or
+        _SHORT_LINK_RE.search(url) is not None or
+        (url.startswith("https://i.y.qq.com") and "songDetail" not in url and "playlist" not in url)
+    )
+    if needs_resolve:
+        url = _resolve(url, referer="https://y.qq.com/")
+    # 歌曲：优先 songDetail/{mid}
     m = _SONG_DETAIL_RE.search(url)
     if m:
         return {"kind": "song", "id": m.group(1)}
-    m = _MID_RE.search(url)
-    if m and ("song" in url.lower() or "playsong" in url.lower()):
+    # 歌曲：?songmid=xxx 或 ?mid=xxx（i.y.qq.com 旧版播放页）
+    m = _SONGMID_RE.search(url) or _MID_RE.search(url)
+    if m and ("song" in url.lower() or "playsong" in url.lower() or "detail" in url.lower()):
         return {"kind": "song", "id": m.group(1)}
-    m = _PLAYLIST_RE.search(url)
+    # 歌单：playlist/{id} 或 ?disstid=xxx
+    m = _PLAYLIST_RE.search(url) or _DISSTID_RE.search(url)
     if m:
         return {"kind": "playlist", "id": m.group(1)}
     return None
@@ -295,7 +338,7 @@ def login_cookie(cookie_str):
     QQ音乐登录态核心两个 cookie：uin=xxx 和 qqmusic_key=xxx（或 qm_keyst=）。
     也支持 musicid + musickey 直接填写（用 = 和 ; 分隔）。
     """
-    s = (cookie_str or "").strip()
+    s = _clean_cookie(cookie_str)
     if not s:
         return None
     # 解析 key=value; key=value 形式
@@ -308,8 +351,10 @@ def login_cookie(cookie_str):
     uin = jar.get("uin") or jar.get("qqmusic_uin")
     musickey = jar.get("qqmusic_key") or jar.get("qm_keyst") or jar.get("musickey")
     if uin and musickey:
+        # uin 可能以 o0/0o 开头（QQ 号的旧前缀），去掉非数字
+        uin_digits = "".join(c for c in str(uin) if c.isdigit())
         try:
-            uin_int = int(uin)
+            uin_int = int(uin_digits) if uin_digits else 0
         except ValueError:
             uin_int = 0
         return {"musicid": uin_int, "musickey": musickey}
