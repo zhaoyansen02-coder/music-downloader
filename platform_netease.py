@@ -24,8 +24,9 @@ import urllib.request
 PLATFORM_KEY = "netease"
 PLATFORM_NAME = "网易云音乐"
 REQUIRES_LOGIN = False  # 免费曲目匿名可下，登录为可选（解锁付费曲目）
-LOGIN_NOTE = ("扫码登录可能受网络影响；若扫码无效，可点「手动输入 Cookie」"
-              "从浏览器 DevTools 复制 MUSIC_U cookie。免费曲目无需登录即可下载。")
+LOGIN_NOTE = ("网易云 PC 网页扫码已被安全风控拦截（code 8821），即使手机确认也会失败；"
+              "请点「手动输入 Cookie」从浏览器 DevTools 复制 MUSIC_U cookie。"
+              "免费曲目无需登录即可下载。")
 
 BASE = "https://music.163.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -167,6 +168,10 @@ def login_poll(session, stop_event):
             return None
         if code == 800:
             return None
+        if code == 8821:
+            # 网易云安全环境风控——扫码请求被服务器判定为非官方客户端，停止轮询
+            # 返回特殊标记，由调用方提示用户改用手动 Cookie
+            return {"__error__": "risk", "message": data.get("message") or "安全环境风控"}
         time.sleep(2)
     return None
 

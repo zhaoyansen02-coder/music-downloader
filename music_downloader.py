@@ -860,7 +860,13 @@ class MusicApp:
                 auth = platform.login_poll(session, stop)
                 if stop.is_set():
                     return
-                if auth:
+                if auth and auth.get("__error__") == "risk":
+                    # 网易云 8821 等安全风控
+                    msg = ("扫码登录被服务器安全风控拦截。"
+                           "请关闭此窗口后点「手动输入 Cookie」登录："
+                           "在浏览器登录 music.163.com，F12→Application→Cookies 复制 MUSIC_U 值。")
+                    self.msg_q.put(("login_fail", win, msg))
+                elif auth:
                     self.msg_q.put(("login_ok", win, platform.PLATFORM_KEY, auth))
                 else:
                     self.msg_q.put(("login_fail", win, "二维码已过期，请点击「刷新二维码」重试"))
