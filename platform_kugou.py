@@ -42,6 +42,8 @@ LOGIN_BASE = "https://login-user.kugou.com"
 _HASH_RE = re.compile(r"[#&]hash=([0-9A-Fa-f]{16,40})")
 _SPECIAL_RE = re.compile(r"special/(?:single/)?(\d+)")
 _GLOBAL_ID_RE = re.compile(r"global_collection_id[=:]\s*\"?(\d+)")
+# 分享页 HTML 里 dataFromSmarty 的 hash 字段：{"hash":"18E9FC6C...","song_name":"..."}
+_SHARE_HASH_RE = re.compile(r'"hash"\s*:\s*"([0-9A-Fa-f]{16,40})"')
 
 
 # ---------------------------------------------------------------------------
@@ -188,24 +190,40 @@ def _resolve_redirect(url, timeout=15):
         return url
 
 
+def _resolve_song_hash(url, timeout=15):
+    """解析歌曲 hash：直接提取 → 跟随短链重定向 → 分享页 HTML。失败返回 None。"""
+    m = _HASH_RE.search(url)
+    if m:
+        return m.group(1).lower()
+    final = _resolve_redirect(url, timeout)
+    m = _HASH_RE.search(final)
+    if m:
+        return m.group(1).lower()
+    # 分享页（如 www.kugou.com/share/xxxx.html）：hash 藏在 dataFromSmarty JS 变量里
+    try:
+        html = _http_text(final, headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
+        m = _SHARE_HASH_RE.search(html) or _HASH_RE.search(html)
+        if m:
+            return m.group(1).lower()
+    except Exception:
+        pass
+    return None
+
+
 def parse_url(url):
     if not url:
         return None
     if "kugou.com" not in url and not _HASH_RE.search(url):
         return None
-    # 短链接（如 t1.kugou.com/xxxx）：本身不带 hash/special，跟随重定向拿到带 hash 的落地页
-    if "kugou.com" in url and not _HASH_RE.search(url) \
-            and "special" not in url and "global_collection_id" not in url:
-        url = _resolve_redirect(url)
-    # 歌曲：hash（含重定向落地页 query 里的 &hash=）
-    m = _HASH_RE.search(url)
-    if m:
-        return {"kind": "song", "id": m.group(1).lower()}
     # 歌单：special id 或 global_collection_id
     if "special" in url or "global_collection_id" in url:
         m = _GLOBAL_ID_RE.search(url) or _SPECIAL_RE.search(url)
         if m:
             return {"kind": "playlist", "id": m.group(1)}
+    # 歌曲：直接 hash / 短链（t1.kugou.com）/ 分享页（m.kugou.com/share/...?chain=）
+    h = _resolve_song_hash(url)
+    if h:
+        return {"kind": "song", "id": h}
     return None
 
 
