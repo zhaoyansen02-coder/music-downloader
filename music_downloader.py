@@ -708,26 +708,66 @@ class MusicApp:
             var.set("✓ 已登录" if p.is_logged_in(auth_map.get(p.PLATFORM_KEY)) else "未登录")
 
     # ------------------------------------------------------------- 登录
+    def _try_one_click_login(self, platform):
+        """一键登录：读本机客户端登录态。返回 (成功, 原因)；成功时已保存并刷新。"""
+        one_click = getattr(platform, "login_one_click", None)
+        if one_click is None:
+            return False, ""
+        try:
+            result = one_click()
+        except Exception as e:
+            result = {"error": str(e)}
+        result = result or {}
+        if platform.is_logged_in(result):
+            self._save_auth(platform.PLATFORM_KEY, result)
+            self._refresh_login_state()
+            self._append_log(f"{platform.PLATFORM_NAME} 一键登录成功（已读取本机客户端登录态）")
+            return True, ""
+        return False, result.get("error", "未检测到登录态")
+
+    def _do_one_click_login(self, platform, win):
+        ok, reason = self._try_one_click_login(platform)
+        if ok:
+            if win.winfo_exists():
+                win.status_var.set("登录成功")
+                win.after(600, lambda: self._on_login_window_close(win))
+        else:
+            if win.winfo_exists():
+                win.status_var.set(reason or "未检测到本机汽水客户端登录态")
+
     def _open_login(self, platform):
         if platform.PLATFORM_KEY in self.login_wins:
             win = self.login_wins[platform.PLATFORM_KEY]
             if win.winfo_exists():
                 win.lift()
                 return
+
+        # 一键登录：扫码回调域名已下线，优先读本机客户端登录态
+        one_click_ok, one_click_reason = self._try_one_click_login(platform)
+        if one_click_ok:
+            return
+
         win = tk.Toplevel(self.root)
-        win.title(f"{platform.PLATFORM_NAME} 扫码登录")
+        win.title(f"{platform.PLATFORM_NAME} 登录")
         win.resizable(False, False)
         win.configure(bg=self.theme_colors.get("bg", "#F5F5F7"))
         self.login_wins[platform.PLATFORM_KEY] = win
 
-        ttk.Label(win, text=f"{platform.PLATFORM_NAME} 扫码登录",
+        ttk.Label(win, text=f"{platform.PLATFORM_NAME} 登录",
                   style="Header.TLabel").pack(padx=20, pady=(16, 4))
         if getattr(platform, "LOGIN_NOTE", None):
-            ttk.Label(win, text=platform.LOGIN_NOTE, style="Warn.TLabel").pack(padx=20)
+            ttk.Label(win, text=platform.LOGIN_NOTE, style="Warn.TLabel",
+                      wraplength=340, justify="left").pack(padx=20)
+
+        if getattr(platform, "login_one_click", None) is not None:
+            ttk.Button(win, text="一键登录（读取本机汽水客户端）",
+                       command=lambda: self._do_one_click_login(platform, win)).pack(padx=20, pady=(8, 0))
+
         win.qr_label = ttk.Label(win, text="正在生成二维码…")
         win.qr_label.pack(padx=20, pady=12)
-        win.status_var = tk.StringVar(value="准备中…")
-        ttk.Label(win, textvariable=win.status_var).pack(padx=20, pady=(0, 4))
+        win.status_var = tk.StringVar(value=one_click_reason or "准备中…")
+        ttk.Label(win, textvariable=win.status_var, wraplength=340,
+                  justify="left").pack(padx=20, pady=(0, 4))
         ttk.Button(win, text="刷新二维码",
                    command=lambda: self._start_login_worker(platform, win)).pack(padx=20, pady=(0, 16))
 

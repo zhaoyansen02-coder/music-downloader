@@ -19,7 +19,9 @@ import urllib.parse
 
 PLATFORM_KEY = "soda"
 PLATFORM_NAME = "汽水音乐"
-LOGIN_NOTE = "需用「抖音」App 扫码（不是汽水音乐 App）；抖音提示「无法访问页面」时，请更新抖音到最新版"
+# 扫码登录回调域名 bff-pc.qishui.com 已被汽水服务端下线（404），抖音 App 扫码会显示
+# 「无法访问页面」；故首选「一键登录」读本机汽水 PC 客户端的 sessionid。
+LOGIN_NOTE = "汽水扫码登录已失效（服务端调整）；请用「一键登录」读取本机已登录的汽水 PC 客户端"
 
 BASE = "https://api.qishui.com"
 UA_PC = "LunaPC/3.5.1"
@@ -242,6 +244,59 @@ def time_sleep(seconds, stop_event):
         if stop_event.is_set():
             return
         time.sleep(0.2)
+
+
+def login_one_click():
+    """一键登录：读本机汽水 PC 客户端的 Cookie 数据库（SQLite）里的 sessionid。
+
+    汽水没有网页登录，唯一可靠的登录态来源是已登录的汽水 PC 客户端（Chromium 内核，
+    Cookie 存于 %APPDATA%/SodaMusic/Network/Cookies）。扫码登录回调域名
+    bff-pc.qishui.com 已下线（404），故此方式作为扫码登录的替代。
+
+    返回 {"sessionid": ...}（成功）或 {"error": 原因}（失败）；绝不把 sessionid 打印到日志。
+    """
+    import sqlite3
+    import shutil
+    import tempfile
+    appdata = os.environ.get("APPDATA", "")
+    db_path = os.path.join(appdata, "SodaMusic", "Network", "Cookies")
+    if not appdata or not os.path.isfile(db_path):
+        return {"error": "未检测到汽水 PC 客户端（未安装或未运行过）"}
+    tmp = None
+    try:
+        # 客户端可能正在运行并独占数据库，先拷贝快照再读，避免锁冲突
+        fd, tmp = tempfile.mkstemp(suffix=".sqlite")
+        os.close(fd)
+        shutil.copy(db_path, tmp)
+        conn = sqlite3.connect(tmp)
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT value FROM cookies "
+                "WHERE host_key IN ('.qishui.com','qishui.com') AND name='sessionid' "
+                "LIMIT 1")
+            row = cur.fetchone()
+        finally:
+            conn.close()
+        if row and row[0]:
+            sid = str(row[0]).strip()
+            if sid:
+                return {"sessionid": sid}
+        return {"error": "未检测到登录态（请先在汽水 PC 客户端里登录）"}
+    except PermissionError:
+        return {"error": "汽水 PC 客户端正在运行，请先退出客户端后再一键登录"}
+    except Exception as e:
+        return {"error": f"读取登录态失败：{e}"}
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def is_logged_in(auth):
+    return bool(auth and auth.get("sessionid"))
 
 
 def is_logged_in(auth):
