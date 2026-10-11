@@ -153,12 +153,23 @@ def _clean_cookie(s):
 
 
 def _set_cookies(headers):
-    """从 Set-Cookie 头解析 {name: value}。"""
+    """从 Set-Cookie 头解析 {name: value}。
+
+    同名 cookie 多次出现时，保留最后一个非空值（ptlogin 在同一响应里
+    会先给 p_skey 真实值，再发一个 p_skey=;Expires=过去时间 来清掉其他
+    域的旧值，必须跳过空值覆盖）。
+    """
     jar = {}
     for sc in headers.get_all("Set-Cookie") or []:
         nv = sc.split(";", 1)[0]
         if "=" in nv:
             k, v = nv.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            # 已有值且新值为空（清除 cookie）：不要覆盖
+            if jar.get(k) and not v:
+                continue
+            # 已有值且是不同域的非空值：保留新值（实际 Set-Cookie 按顺序，后发的是最终要设置的）
             jar[k] = v
     return jar
 
