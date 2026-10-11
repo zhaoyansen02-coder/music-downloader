@@ -33,7 +33,8 @@ import urllib.parse
 PLATFORM_KEY = "qqmusic"
 PLATFORM_NAME = "QQ音乐"
 REQUIRES_LOGIN = False  # 免费曲目匿名可下，登录为可选（解锁付费曲目）
-LOGIN_NOTE = "用「手机 QQ」扫码；免费曲目无需登录即可下载，登录后可下载付费曲目。"
+LOGIN_NOTE = ("用「手机 QQ」扫码；若扫码无效，可点「手动输入 Cookie」"
+              "从浏览器 DevTools 复制 uin + qqmusic_key。免费曲目无需登录即可下载。")
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -244,11 +245,18 @@ def _authorize_qq(jump_url):
          "param": {"code": code}},
         extra_comm={"tmeLoginType": "2"})
     data = r0.get("data") or {}
-    musicid = data.get("musicid") or data.get("uin") or data.get("musicId")
-    musickey = data.get("musickey") or data.get("comm")
+    # QQ 登录链路字段名可能是 musicid/musickey，也可能是 uin/musicKey/qqmusic_key
+    musicid = (data.get("musicid") or data.get("uin") or data.get("musicId")
+               or data.get("musicUin") or data.get("userId"))
+    musickey = (data.get("musickey") or data.get("musicKey") or data.get("musickeyNew")
+                or data.get("qqmusic_key") or data.get("key") or data.get("token"))
     if not musicid or not musickey:
         return None
-    return {"musicid": int(musicid), "musickey": musickey}
+    try:
+        musicid = int(musicid)
+    except (TypeError, ValueError):
+        pass
+    return {"musicid": musicid, "musickey": musickey}
 
 
 def login_poll(session, stop_event):
@@ -279,6 +287,39 @@ def login_poll(session, stop_event):
 
 def is_logged_in(auth):
     return bool(auth and auth.get("musicid") and auth.get("musickey"))
+
+
+def login_cookie(cookie_str):
+    """QQ音乐：从 cookie 字符串里提取 uin + qqmusic_key（musickey），返回 auth 或 None。
+
+    QQ音乐登录态核心两个 cookie：uin=xxx 和 qqmusic_key=xxx（或 qm_keyst=）。
+    也支持 musicid + musickey 直接填写（用 = 和 ; 分隔）。
+    """
+    s = (cookie_str or "").strip()
+    if not s:
+        return None
+    # 解析 key=value; key=value 形式
+    jar = {}
+    for part in s.split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            jar[k.strip()] = v.strip()
+    uin = jar.get("uin") or jar.get("qqmusic_uin")
+    musickey = jar.get("qqmusic_key") or jar.get("qm_keyst") or jar.get("musickey")
+    if uin and musickey:
+        try:
+            uin_int = int(uin)
+        except ValueError:
+            uin_int = 0
+        return {"musicid": uin_int, "musickey": musickey}
+    # 也支持 musicid=xxx; musickey=xxx 格式
+    if jar.get("musicid") and jar.get("musickey"):
+        try:
+            return {"musicid": int(jar["musicid"]), "musickey": jar["musickey"]}
+        except ValueError:
+            return None
+    return None
 
 
 # ---------------------------------------------------------------------------

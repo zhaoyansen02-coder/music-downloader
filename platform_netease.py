@@ -24,7 +24,8 @@ import urllib.request
 PLATFORM_KEY = "netease"
 PLATFORM_NAME = "网易云音乐"
 REQUIRES_LOGIN = False  # 免费曲目匿名可下，登录为可选（解锁付费曲目）
-LOGIN_NOTE = "登录后可下载付费曲目；免费曲目无需登录即可下载。"
+LOGIN_NOTE = ("扫码登录可能受网络影响；若扫码无效，可点「手动输入 Cookie」"
+              "从浏览器 DevTools 复制 MUSIC_U cookie。免费曲目无需登录即可下载。")
 
 BASE = "https://music.163.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -97,8 +98,20 @@ def login_qr():
     """发起扫码登录，返回 (二维码PNG字节, session)。"""
     import qrcode
     import io
+    import http.cookiejar
 
-    data = _get_json("/api/login/qrcode/unikey?type=1")
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    # 先访问首页种引导 cookie（__csrf 等）
+    try:
+        opener.open(urllib.request.Request(BASE + "/", headers={"User-Agent": UA}), timeout=10).read()
+    except Exception:
+        pass
+    # 用同一 opener 请求 unikey
+    req = urllib.request.Request(BASE + "/api/login/qrcode/unikey?type=1",
+                                 headers={"User-Agent": UA, "Referer": BASE + "/"})
+    with opener.open(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
     unikey = data.get("unikey")
     if not unikey:
         raise RuntimeError(f"网易云登录：未获取到 unikey：{data}")
@@ -106,36 +119,84 @@ def login_qr():
     img = qrcode.make(content)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
-    return buf.getvalue(), {"unikey": unikey}
+    return buf.getvalue(), {"unikey": unikey, "_cj": cj, "_opener": opener}
 
 
 def login_poll(session, stop_event):
     unikey = session["unikey"]
+    cj = session.get("_cj")
+    opener = session.get("_opener")
+    if opener is None:
+        import http.cookiejar
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
     while not stop_event.is_set():
-        set_cookies = []
+        data = {}
         try:
             req = urllib.request.Request(
                 f"{BASE}/api/login/qrcode/client/login?key={unikey}&type=1",
                 headers={"User-Agent": UA, "Referer": BASE + "/"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with opener.open(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
-                set_cookies = resp.headers.get_all("Set-Cookie") or []
         except Exception:
             data = {}
         code = data.get("code")
         if code == 803:
-            cookie = _extract_musicu(set_cookies)
-            if cookie:
-                return {"cookie": cookie}
+            # 803 后主动请求一次账户接口，触发所有必要的 cookie 跳转/种入
+            try:
+                req_acct = urllib.request.Request(
+                    BASE + "/api/nuser/account/get",
+                    headers={"User-Agent": UA, "Referer": BASE + "/"})
+                with opener.open(req_acct, timeout=15) as resp:
+                    acct = json.loads(resp.read().decode("utf-8", "replace"))
+                profile = acct.get("profile") or acct.get("account") or {}
+                nickname = profile.get("nickname") or profile.get("userName") or ""
+            except Exception:
+                nickname = ""
+            # 从 jar 找 MUSIC_U
+            music_u = None
+            for c in cj:
+                if c.name == "MUSIC_U" and c.value:
+                    music_u = c.value
+                    break
+            if music_u:
+                parts = []
+                for c in cj:
+                    parts.append(f"{c.name}={c.value}")
+                return {"cookie": "; ".join(parts), "nickname": nickname}
             return None
         if code == 800:
-            return None  # 二维码过期
+            return None
         time.sleep(2)
     return None
 
 
 def is_logged_in(auth):
     return bool(auth and auth.get("cookie"))
+
+
+def login_cookie(cookie_str):
+    """用用户从浏览器复制的 Cookie 字符串登录，返回 auth dict 或 None。"""
+    cookie_str = (cookie_str or "").strip()
+    if not cookie_str:
+        return None
+    # 必须包含 MUSIC_U
+    if "MUSIC_U=" not in cookie_str:
+        return None
+    # 简单验证：请求一次账户接口
+    try:
+        req = urllib.request.Request(
+            BASE + "/api/nuser/account/get",
+            headers={"User-Agent": UA, "Referer": BASE + "/", "Cookie": cookie_str})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            acct = json.loads(resp.read().decode("utf-8", "replace"))
+        if acct.get("code") == 200 and acct.get("profile"):
+            nick = acct["profile"].get("nickname") or ""
+            return {"cookie": cookie_str, "nickname": nick}
+    except Exception:
+        pass
+    # 验证失败但格式看起来对，仍然返回（可能接口变了）
+    return {"cookie": cookie_str}
 
 
 # ---------------------------------------------------------------------------

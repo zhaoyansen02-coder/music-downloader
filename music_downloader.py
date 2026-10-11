@@ -742,6 +742,61 @@ class MusicApp:
             if win.winfo_exists():
                 win.status_var.set(reason or "未检测到本机客户端登录态")
 
+    def _do_manual_cookie(self, platform, win):
+        """弹窗让用户粘贴 Cookie，验证后保存。"""
+        from tkinter import simpledialog
+        # 提示文案
+        hint_map = {
+            "netease": (
+                "请从浏览器 (music.163.com 已登录状态) DevTools 复制 Cookie 字符串粘贴。\n"
+                "方法：F12 → Network → 刷新页面 → 随便点一个请求 → "
+                "Request Headers 里的 Cookie: 整行复制。\n"
+                "Cookie 里必须包含 MUSIC_U=..."
+            ),
+            "qqmusic": (
+                "请从浏览器 (y.qq.com 已登录状态) DevTools 复制 Cookie 字符串粘贴。\n"
+                "方法：F12 → Network → 刷新页面 → 随便点一个请求 → "
+                "Request Headers 里的 Cookie: 整行复制。\n"
+                "Cookie 里必须包含 uin=... 和 qqmusic_key=..."
+            ),
+            "kugou": (
+                "请从浏览器 (kugou.com 已登录状态) DevTools 复制 Cookie 字符串粘贴。"
+            ),
+        }
+        hint = hint_map.get(platform.PLATFORM_KEY, "请粘贴 Cookie 字符串：")
+        dlg = tk.Toplevel(win)
+        dlg.title(f"手动输入 {platform.PLATFORM_NAME} Cookie")
+        dlg.transient(win)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        ttk.Label(dlg, text=hint, wraplength=440, justify="left").pack(
+            padx=16, pady=(14, 8))
+        txt = tk.Text(dlg, width=60, height=6, font=("Consolas", 9))
+        txt.pack(padx=16, pady=(0, 8))
+        msg_var = tk.StringVar(value="")
+        ttk.Label(dlg, textvariable=msg_var, style="Warn.TLabel",
+                  wraplength=440).pack(padx=16)
+        btns = ttk.Frame(dlg); btns.pack(padx=16, pady=(8, 14), fill="x")
+
+        def on_ok():
+            s = txt.get("1.0", "end").strip()
+            login_fn = getattr(platform, "login_cookie", None)
+            auth = login_fn(s) if login_fn else None
+            if not auth:
+                msg_var.set("Cookie 无效或缺少必要字段，请检查后重试")
+                return
+            self._save_auth(platform.PLATFORM_KEY, auth)
+            self._refresh_login_state()
+            self._append_log(f"{platform.PLATFORM_NAME} 手动登录成功")
+            if win.winfo_exists():
+                win.status_var.set("登录成功")
+                win.after(400, lambda: self._on_login_window_close(win))
+            dlg.destroy()
+
+        ttk.Button(btns, text="确定", command=on_ok).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="right")
+        dlg.wait_window()
+
     def _open_login(self, platform):
         if platform.PLATFORM_KEY in self.login_wins:
             win = self.login_wins[platform.PLATFORM_KEY]
@@ -775,8 +830,11 @@ class MusicApp:
         win.status_var = tk.StringVar(value=one_click_reason or "准备中…")
         ttk.Label(win, textvariable=win.status_var, wraplength=340,
                   justify="left").pack(padx=20, pady=(0, 4))
-        ttk.Button(win, text="刷新二维码",
-                   command=lambda: self._start_login_worker(platform, win)).pack(padx=20, pady=(0, 16))
+        btn_row = ttk.Frame(win); btn_row.pack(padx=20, pady=(0, 16))
+        ttk.Button(btn_row, text="刷新二维码",
+                   command=lambda: self._start_login_worker(platform, win)).pack(side="left")
+        ttk.Button(btn_row, text="手动输入 Cookie",
+                   command=lambda: self._do_manual_cookie(platform, win)).pack(side="left", padx=(8, 0))
 
         win.protocol("WM_DELETE_WINDOW", lambda w=win: self._on_login_window_close(w))
 
