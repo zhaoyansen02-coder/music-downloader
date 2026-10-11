@@ -170,27 +170,58 @@ def _cookie_header(jar):
 # ---------------------------------------------------------------------------
 # musicu.fcg
 # ---------------------------------------------------------------------------
-def _musicu(req_0, auth=None, extra_comm=None):
-    """POST musicu.fcg，返回 req_0 对应的 JSON dict。"""
-    comm = {"ct": "19", "cv": "1859", "format": "json"}
-    if auth:
-        comm["uin"] = str(auth.get("musicid") or "0")
-        g_tk = str(hash33(auth.get("musickey") or ""))
-        comm["g_tk"] = g_tk
-        comm["g_tk_new_20200303"] = g_tk
-    if extra_comm:
-        comm.update(extra_comm)
+def _musicu(req_0, auth=None, comm=None):
+    """POST musicu.fcg，返回 req_0 对应的 JSON dict。
 
+    可通过 comm 参数覆盖默认 comm；若 comm 为 None 则用 Android 客户端模板
+    （ct=11, cv=20090008）。vkey 等公开接口不需要 sign，匿名即可。
+    """
+    import time as _t
+    if comm is None:
+        guid = "%032x" % random.getrandbits(128)
+        qimei36 = "%036x" % random.getrandbits(144)
+        musicid = str((auth or {}).get("musicid") or "0")
+        musickey = ((auth or {}).get("musickey") or "")
+        comm = {
+            "ct": "11", "cv": "20090008", "v": "20090008",
+            "chid": "10003505",
+            "tmeAppID": "qqmusic",
+            "tmeLoginType": "2",
+            "authst": musickey,
+            "qq": musicid,
+            "traceid": f"10002_{musicid}_{int(_t.time())}",
+            "QIMEI36": qimei36,
+            "OpenUDID": guid,
+            "udid": guid,
+            "format": "json",
+            "inCharset": "utf-8",
+            "outCharset": "utf-8",
+        }
     body_obj = {"comm": comm, "req_0": req_0}
-    compact = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":"))
-    body_obj["sign"] = "zzc" + hashlib.md5((SIGN_KEY + compact).encode("utf-8")).hexdigest()
     body = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
     st, hdr, raw = _read("https://u.y.qq.com/cgi-bin/musicu.fcg",
                          referer="https://y.qq.com/", data=body)
     if not raw:
         return {}
     return (json.loads(raw.decode("utf-8", "replace")).get("req_0") or {})
+
+
+def _get_cdn_sip(auth=None):
+    """取当前可用的 CDN sip 列表（音频分发地址）。失败返回兜底常量。"""
+    try:
+        guid = "%032x" % random.getrandbits(128)
+        r0 = _musicu({
+            "module": "music.audioCdnDispatch.cdnDispatch",
+            "method": "GetCdnDispatch",
+            "param": {"guid": guid, "uid": "0", "use_new_domain": 1, "use_ipv6": 1},
+        }, auth=auth)
+        sip = ((r0.get("data") or {}).get("sip")) or []
+        if sip:
+            return sip
+    except Exception:
+        pass
+    return ["https://isure.stream.qqmusic.qq.com/",
+            "https://dl.stream.qqmusic.qq.com/"]
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +361,9 @@ def _authorize_qq(jump_url):
     r0 = _musicu(
         {"module": "QQConnectLogin.LoginServer", "method": "QQLogin",
          "param": {"code": code}},
-        extra_comm={"tmeLoginType": "2"})
+        comm={"ct": "11", "cv": "20090008", "v": "20090008",
+              "tmeAppID": "qqmusic", "tmeLoginType": "2",
+              "format": "json", "inCharset": "utf-8", "outCharset": "utf-8"})
     data = r0.get("data") or {}
     # QQ 登录链路字段名可能是 musicid/musickey，也可能是 uin/musicKey/qqmusic_key
     musicid = (data.get("musicid") or data.get("uin") or data.get("musicId")
@@ -487,24 +520,47 @@ def fetch_audio(song_id_or_mid, auth):
         return None, {}
     guid = "%032x" % random.getrandbits(128)
     login_uin = str((auth or {}).get("musicid") or "0")
+    # 先取 CDN 分发列表（比 vkey 返回的 sip 更新、更全）
+    sip = _get_cdn_sip(auth)
     for prefix in ("M800", "M500"):
-        filename = "%s%s.mp3" % (prefix, songmid)
+        # 无 media_mid 时文件名格式：前缀 + mid + mid + .mp3
+        filename = "%s%s%s.mp3" % (prefix, songmid, songmid)
         r0 = _musicu({
-            "module": "vkey.GetVkeyServer", "method": "CgiGetVkey",
+            "module": "music.vkey.GetVkey",
+            "method": "UrlGetVkey",
             "param": {
-                "guid": guid, "songmid": [songmid], "songtype": [0],
-                "uin": login_uin, "loginflag": 1, "platform": "20",
+                "uin": login_uin,
                 "filename": [filename],
+                "guid": guid,
+                "songmid": [songmid],
+                "songtype": [0],
+                "ctx": 0,
             }}, auth=auth)
         data = r0.get("data") or {}
-        sip = data.get("sip") or []
         info = (data.get("midurlinfo") or [{}])[0]
         purl = info.get("purl") or ""
-        if purl and sip:
-            host = sip[0]
-            full = (host + purl).replace("http://", "https://")
-            headers = {"User-Agent": UA, "Referer": "https://y.qq.com/"}
-            return full, {"ext": ".mp3", "headers": headers}
+        result_code = info.get("result")
+        if not purl or result_code != 0:
+            continue
+        # 依次尝试每个 CDN 节点，http/https 都试
+        for host in sip + (data.get("sip") or []):
+            host = host.rstrip("/")
+            for scheme in ("https", "http"):
+                if host.startswith("http://") or host.startswith("https://"):
+                    full = host + "/" + purl
+                    # 按 host 自带协议
+                else:
+                    full = "%s://%s/%s" % (scheme, host, purl)
+                try:
+                    headers = {"User-Agent": UA, "Referer": "https://y.qq.com/",
+                               "Range": "bytes=0-1023"}
+                    req = urllib.request.Request(full, headers=headers)
+                    with urllib.request.urlopen(req, timeout=12) as resp:
+                        if resp.status in (200, 206):
+                            return full, {"ext": ".mp3", "headers": {
+                                "User-Agent": UA, "Referer": "https://y.qq.com/"}}
+                except Exception:
+                    continue
     return None, {}
 
 
