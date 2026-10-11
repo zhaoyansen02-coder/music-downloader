@@ -1,0 +1,367 @@
+# -*- coding: utf-8 -*-
+"""QQ音乐平台模块（musicu.fcg sign 签名 + ptlogin 扫码，纯函数，无 GUI 依赖）。
+
+2026-10 实测（参照开源实现 luren-dc/QQMusicApi 并真机验证关键环节）：
+
+- sign 签名：sign = "zzc" + MD5("CJBPACrRuNy7" + 紧凑 JSON body)，加在 musicu.fcg body 顶层。
+- 扫码登录：GET ssl.ptlogin2.qq.com/ptqrshow 拿二维码 PNG + qrsig cookie
+  → hash33(qrsig) 得 ptqrtoken → 轮询 ptqrlogin（ptuiCB 状态码
+  66=待扫、67=已扫待确认、65=过期、0=成功）
+  → 成功后 check_sig 拿 p_skey → graph.qq.com/authorize 拿 code
+  → musicu.fcg QQConnectLogin/QQLogin 换 musicid + musickey。
+- 歌曲元数据：c.y.qq.com fcg_play_single_song.fcg
+- 歌曲直链：musicu.fcg vkey.GetVkeyServer/CgiGetVkey，filename 前缀 M800=320k、M500=128k，
+  取 midurlinfo[0].purl 拼 sip[0] CDN。
+- 歌词：c.y.qq.com fcg_query_lyric_new.fcg?nobase64=1 直接返回明文 LRC（无需 QRC 3DES 解密）。
+- 歌单：c.y.qq.com fcg_v8_playlist_cp.fcg?newsong=1 取 data.cdlist[0].songlist[].mid。
+
+免费曲目匿名即可拿到完整 320k 直链；付费曲目需登录后的账号权益，purl 为空时返回 None
+（检测跳过，不绕过 VIP）。故 REQUIRES_LOGIN=False：未登录也能下载免费曲目，
+登录仅用于解锁付费曲目。
+
+⚠ 登录成功后的 check_sig/authorize/QQLogin 链路参数严格照开源实现，需手机 QQ 真机扫码终验。
+"""
+
+import re
+import json
+import time
+import random
+import hashlib
+import urllib.request
+import urllib.parse
+
+PLATFORM_KEY = "qqmusic"
+PLATFORM_NAME = "QQ音乐"
+REQUIRES_LOGIN = False  # 免费曲目匿名可下，登录为可选（解锁付费曲目）
+LOGIN_NOTE = "用「手机 QQ」扫码；免费曲目无需登录即可下载，登录后可下载付费曲目。"
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+APPID = "716027609"
+DAID = "383"
+PT_3RD_AID = "100497308"
+SIGN_KEY = "CJBPACrRuNy7"
+
+_SONG_DETAIL_RE = re.compile(r"songDetail/([0-9A-Za-z]+)")
+_PLAYLIST_RE = re.compile(r"playlist/(\d+)")
+_MID_RE = re.compile(r"[?&]mid=([0-9A-Za-z]+)")
+_PTUI_RE = re.compile(r"ptuiCB\((.*?)\)")
+_PTUI_ARGS_RE = re.compile(r"'((?:\\.|[^']*))'")
+_SIGX_RE = re.compile(r"(?:\?|&)ptsigx=(.+?)(?:&|$)")
+_UIN_RE = re.compile(r"(?:\?|&)uin=(.+?)(?:&|$)")
+_CODE_RE = re.compile(r"(?:\?|&)code=(.+?)(?:&|$)")
+
+
+# ---------------------------------------------------------------------------
+# 通用工具
+# ---------------------------------------------------------------------------
+def hash33(s, h=0):
+    """QQ hash33：h = (h<<5)+h+ord(c)，最后 & 0x7fffffff。"""
+    for ch in s:
+        h = (h << 5) + h + ord(ch)
+    return 2147483647 & h
+
+
+def _read(url, cookie=None, referer=None, data=None, follow=True):
+    """发请求，返回 (status, headers, body_bytes)。follow=False 时不跟随 302（抛 HTTPError）。"""
+    headers = {"User-Agent": UA}
+    if cookie:
+        headers["Cookie"] = cookie
+    if referer:
+        headers["Referer"] = referer
+    if follow:
+        opener = urllib.request.build_opener()
+    else:
+        class _StopRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        opener = urllib.request.build_opener(_StopRedirect)
+    req = urllib.request.Request(url, data=data, headers=headers)
+    try:
+        with opener.open(req, timeout=30) as resp:
+            return resp.status, resp.headers, resp.read()
+    except urllib.error.HTTPError as e:
+        # 不跟随模式下 302/301 也走这里，headers 带 Location / Set-Cookie
+        return e.code, e.headers, e.read() if follow else b""
+
+
+def _resolve(url):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.geturl()
+    except Exception:
+        return url
+
+
+def _set_cookies(headers):
+    """从 Set-Cookie 头解析 {name: value}。"""
+    jar = {}
+    for sc in headers.get_all("Set-Cookie") or []:
+        nv = sc.split(";", 1)[0]
+        if "=" in nv:
+            k, v = nv.split("=", 1)
+            jar[k] = v
+    return jar
+
+
+def _cookie_header(jar):
+    return "; ".join(f"{k}={v}" for k, v in jar.items())
+
+
+# ---------------------------------------------------------------------------
+# musicu.fcg
+# ---------------------------------------------------------------------------
+def _musicu(req_0, auth=None, extra_comm=None):
+    """POST musicu.fcg，返回 req_0 对应的 JSON dict。"""
+    comm = {"ct": "19", "cv": "1859", "format": "json"}
+    if auth:
+        comm["uin"] = str(auth.get("musicid") or "0")
+        g_tk = str(hash33(auth.get("musickey") or ""))
+        comm["g_tk"] = g_tk
+        comm["g_tk_new_20200303"] = g_tk
+    if extra_comm:
+        comm.update(extra_comm)
+
+    body_obj = {"comm": comm, "req_0": req_0}
+    compact = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":"))
+    body_obj["sign"] = "zzc" + hashlib.md5((SIGN_KEY + compact).encode("utf-8")).hexdigest()
+    body = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    st, hdr, raw = _read("https://u.y.qq.com/cgi-bin/musicu.fcg",
+                         referer="https://y.qq.com/", data=body)
+    if not raw:
+        return {}
+    return (json.loads(raw.decode("utf-8", "replace")).get("req_0") or {})
+
+
+# ---------------------------------------------------------------------------
+# 链接解析
+# ---------------------------------------------------------------------------
+def parse_url(url):
+    if not url:
+        return None
+    if "qq.com" not in url:
+        return None
+    if ("y.qq.com" in url or "c6.y.qq.com" in url or
+            url.startswith("https://i.y.qq.com")):
+        if "fcgi-bin/u" in url or "/u?__" in url:
+            url = _resolve(url)
+    m = _SONG_DETAIL_RE.search(url)
+    if m:
+        return {"kind": "song", "id": m.group(1)}
+    m = _MID_RE.search(url)
+    if m and ("song" in url.lower() or "playsong" in url.lower()):
+        return {"kind": "song", "id": m.group(1)}
+    m = _PLAYLIST_RE.search(url)
+    if m:
+        return {"kind": "playlist", "id": m.group(1)}
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 登录（ptlogin 扫码）
+# ---------------------------------------------------------------------------
+def login_qr():
+    """发起扫码登录，返回 (二维码PNG字节, session)。"""
+    t = random.random()
+    url = (f"https://ssl.ptlogin2.qq.com/ptqrshow?appid={APPID}&e=2&l=M&s=3&d=72"
+           f"&v=4&t={t}&daid={DAID}&pt_3rd_aid={PT_3RD_AID}")
+    # 用 cookieJar 接住 qrsig
+    cj = __import__("http.cookiejar", fromlist=["CookieJar"]).CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    with opener.open(urllib.request.Request(
+            url, headers={"User-Agent": UA,
+                          "Referer": "https://xui.ptlogin2.qq.com/"}), timeout=20) as resp:
+        png = resp.read()
+    qrsig = None
+    for c in cj:
+        if c.name == "qrsig":
+            qrsig = c.value
+    if not qrsig:
+        raise RuntimeError("QQ音乐登录：未获取到 qrsig")
+    return png, {"qrsig": qrsig}
+
+
+def _parse_ptui(text):
+    m = _PTUI_RE.search(text)
+    if not m:
+        return None
+    return _PTUI_ARGS_RE.findall(m.group(1))
+
+
+def _authorize_qq(jump_url):
+    """ptqrlogin 成功后，用 jump_url 里的 uin/sigx 完成 check_sig→authorize→QQLogin。"""
+    uin_m = _UIN_RE.search(jump_url)
+    sigx_m = _SIGX_RE.search(jump_url)
+    if not uin_m or not sigx_m:
+        return None
+    uin, sigx = uin_m.group(1), sigx_m.group(1)
+
+    # 1) check_sig（不跟随 302，从 Set-Cookie 取 p_skey 等）
+    s_url = "https://graph.qq.com/oauth2.0/login_jump"
+    cs_params = {
+        "uin": uin, "pttype": "1", "service": "ptqrlogin", "nodirect": "0",
+        "ptsigx": sigx, "s_url": s_url, "ptlang": "2052", "ptredirect": "100",
+        "aid": APPID, "daid": DAID, "j_later": "0", "low_login_hour": "0",
+        "regmaster": "0", "pt_login_type": "3", "pt_aid": "0", "pt_aaid": "16",
+        "pt_light": "0", "pt_3rd_aid": PT_3RD_AID,
+    }
+    cs_url = "https://ssl.ptlogin2.graph.qq.com/check_sig?" + urllib.parse.urlencode(cs_params)
+    code_cs, hdr_cs, _ = _read(cs_url, referer="https://xui.ptlogin2.qq.com/", follow=False)
+    cookies = _set_cookies(hdr_cs)
+    p_skey = cookies.get("p_skey")
+    if not p_skey:
+        return None
+
+    # 2) graph.qq.com/authorize（POST，不跟随，从 302 Location 取 code）
+    redirect_uri = ("https://y.qq.com/portal/wx_redirect.html?login_type=1"
+                    "&surl=https://y.qq.com/")
+    auth_form = {
+        "response_type": "code", "client_id": PT_3RD_AID,
+        "redirect_uri": redirect_uri, "scope": "get_user_info,get_app_friends",
+        "state": "state", "switch": "", "from_ptlogin": "1", "src": "1",
+        "update_auth": "1", "openapi": "1010_1030",
+        "g_tk": str(hash33(p_skey, 5381)),
+        "auth_time": str(int(time.time() * 1000)),
+        "ui": "%032x" % random.getrandbits(128),
+    }
+    auth_body = urllib.parse.urlencode(auth_form).encode("utf-8")
+    code_a, hdr_a, _ = _read(
+        "https://graph.qq.com/oauth2.0/authorize",
+        cookie=_cookie_header(cookies), referer="https://graph.qq.com/",
+        data=auth_body, follow=False)
+    location = (hdr_a.get("Location") if hdr_a else "") or ""
+    code_m = _CODE_RE.search(location)
+    if not code_m:
+        return None
+    code = code_m.group(1)
+
+    # 3) QQLogin 换 musicid + musickey
+    r0 = _musicu(
+        {"module": "QQConnectLogin.LoginServer", "method": "QQLogin",
+         "param": {"code": code}},
+        extra_comm={"tmeLoginType": "2"})
+    data = r0.get("data") or {}
+    musicid = data.get("musicid") or data.get("uin") or data.get("musicId")
+    musickey = data.get("musickey") or data.get("comm")
+    if not musicid or not musickey:
+        return None
+    return {"musicid": int(musicid), "musickey": musickey}
+
+
+def login_poll(session, stop_event):
+    qrsig = session["qrsig"]
+    token = hash33(qrsig)
+    while not stop_event.is_set():
+        u1 = urllib.parse.quote("https://graph.qq.com/oauth2.0/login_jump", safe="")
+        url = ("https://ssl.ptlogin2.qq.com/ptqrlogin?u1=%s&ptqrtoken=%d&ptredirect=0"
+               "&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-%.3f&js_ver=20102616"
+               "&js_type=1&pt_uistyle=40&aid=%s&daid=%s&pt_3rd_aid=%s&has_onekey=1"
+               ) % (u1, token, time.time() * 1000, APPID, DAID, PT_3RD_AID)
+        args = None
+        try:
+            _, _, raw = _read(url, cookie=f"qrsig={qrsig}",
+                              referer="https://xui.ptlogin2.qq.com/")
+            args = _parse_ptui(raw.decode("utf-8", "replace"))
+        except Exception:
+            args = None
+        if args:
+            status = args[0]
+            if status == "0":  # 成功
+                return _authorize_qq(args[2])
+            if status == "65":  # 二维码失效
+                return None
+        time.sleep(2)
+    return None
+
+
+def is_logged_in(auth):
+    return bool(auth and auth.get("musicid") and auth.get("musickey"))
+
+
+# ---------------------------------------------------------------------------
+# 歌曲信息 / 直链 / 歌词 / 歌单
+# ---------------------------------------------------------------------------
+def fetch_song(songmid, auth):
+    url = ("https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?songmid=%s"
+           "&format=json&platform=yqq") % songmid
+    _, _, raw = _read(url, referer="https://y.qq.com/")
+    try:
+        arr = json.loads(raw.decode("utf-8", "replace")).get("data") or []
+    except Exception:
+        arr = []
+    if not arr:
+        return {"title": songmid, "artist": "未知歌手", "album": "", "cover_url": ""}
+    s = arr[0]
+    singers = s.get("singer") or []
+    artist = " / ".join(x.get("name") for x in singers
+                        if isinstance(x, dict) and x.get("name"))
+    album_obj = s.get("album") or {}
+    album = album_obj.get("name") or ""
+    albummid = album_obj.get("mid") or ""
+    cover_url = ("https://y.qq.com/music/photo_new/T002R300x300M000%s.jpg"
+                 % albummid) if albummid else ""
+    return {
+        "title": s.get("name") or songmid,
+        "artist": artist or "未知歌手",
+        "album": album,
+        "cover_url": cover_url,
+    }
+
+
+def fetch_audio(songmid, auth):
+    """拿歌曲直链，M800(320k)→M500(128k) 降级。purl 为空（付费/版权）返回 (None, {})。"""
+    guid = "%032x" % random.getrandbits(128)
+    login_uin = str((auth or {}).get("musicid") or "0")
+    for prefix in ("M800", "M500"):
+        filename = "%s%s.mp3" % (prefix, songmid)
+        r0 = _musicu({
+            "module": "vkey.GetVkeyServer", "method": "CgiGetVkey",
+            "param": {
+                "guid": guid, "songmid": [songmid], "songtype": [0],
+                "uin": login_uin, "loginflag": 1, "platform": "20",
+                "filename": [filename],
+            }}, auth=auth)
+        data = r0.get("data") or {}
+        sip = data.get("sip") or []
+        info = (data.get("midurlinfo") or [{}])[0]
+        purl = info.get("purl") or ""
+        if purl and sip:
+            host = sip[0]
+            # 统一用 https / 兼容域名
+            full = (host + purl).replace("http://", "https://")
+            headers = {"User-Agent": UA, "Referer": "https://y.qq.com/"}
+            return full, {"ext": ".mp3", "headers": headers}
+    return None, {}
+
+
+def fetch_lyrics(songmid, auth):
+    url = ("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=%s"
+           "&format=json&nobase64=1&g_tk=5381") % songmid
+    _, _, raw = _read(url, referer="https://y.qq.com/")
+    try:
+        d = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        return None
+    if d.get("retcode") not in (0, None):
+        return None
+    lrc = d.get("lyric") or ""
+    return lrc or None
+
+
+def fetch_playlist(playlist_id, auth):
+    url = ("https://c.y.qq.com/v8/fcg-bin/fcg_v8_playlist_cp.fcg?id=%s"
+           "&format=json&platform=yqq&newsong=1&inCharset=utf8&outCharset=utf-8"
+           ) % playlist_id
+    _, _, raw = _read(url, referer="https://y.qq.com/")
+    try:
+        d = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        return "QQ音乐歌单", []
+    cd = ((d.get("data") or {}).get("cdlist") or [{}])[0]
+    title = cd.get("dissname") or "QQ音乐歌单"
+    mids = [s.get("mid") for s in (cd.get("songlist") or [])
+            if isinstance(s, dict) and s.get("mid")]
+    return title, mids

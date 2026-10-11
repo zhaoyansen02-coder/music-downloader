@@ -28,6 +28,8 @@ import tkinter as tk
 from tkinter import ttk, scrolledtext, filedialog, messagebox
 
 import platform_kugou
+import platform_netease
+import platform_qqmusic
 
 APP_TITLE = "音乐下载工具"
 APP_VERSION = "1.0"
@@ -265,9 +267,9 @@ class _Cancelled(Exception):
 
 
 # ---------------------------------------------------------------------------
-# 平台注册（阶段1：酷狗；阶段2：+ 网易云 + QQ音乐）
+# 平台注册：酷狗 + 网易云 + QQ音乐
 # ---------------------------------------------------------------------------
-PLATFORMS = [platform_kugou]
+PLATFORMS = [platform_kugou, platform_netease, platform_qqmusic]
 
 
 # ---------------------------------------------------------------------------
@@ -441,7 +443,7 @@ def download_song(url, cfg, logger, stop_event, progress_cb):
         return {"ok": False, "files": [], "error": "该链接是歌单，请使用歌单下载"}
 
     auth = cfg.get("platform_auth", {}).get(platform.PLATFORM_KEY)
-    if not platform.is_logged_in(auth):
+    if getattr(platform, "REQUIRES_LOGIN", True) and not platform.is_logged_in(auth):
         return {"ok": False, "files": [], "error": f"请先登录 {platform.PLATFORM_NAME}",
                 "need_login": platform.PLATFORM_KEY}
 
@@ -459,7 +461,7 @@ def download_playlist(url, cfg, logger, stop_event, progress_cb):
         return {"ok": False, "files": [], "error": "该链接是单曲，请使用单曲下载"}
 
     auth = cfg.get("platform_auth", {}).get(platform.PLATFORM_KEY)
-    if not platform.is_logged_in(auth):
+    if getattr(platform, "REQUIRES_LOGIN", True) and not platform.is_logged_in(auth):
         return {"ok": False, "files": [], "error": f"请先登录 {platform.PLATFORM_NAME}",
                 "need_login": platform.PLATFORM_KEY}
 
@@ -704,7 +706,13 @@ class MusicApp:
             var = self.login_state_vars.get(p.PLATFORM_KEY)
             if var is None:
                 continue
-            var.set("✓ 已登录" if p.is_logged_in(auth_map.get(p.PLATFORM_KEY)) else "未登录")
+            auth = auth_map.get(p.PLATFORM_KEY)
+            if p.is_logged_in(auth):
+                var.set("✓ 已登录")
+            elif getattr(p, "REQUIRES_LOGIN", True):
+                var.set("未登录")
+            else:
+                var.set("免费可下")
 
     # ------------------------------------------------------------- 登录
     def _try_one_click_login(self, platform):
